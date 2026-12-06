@@ -11,6 +11,10 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 
+// v1 agent 接口：隔离加载，失败时只禁用 v1，不影响旧服务启动
+let agentApi = null;
+try { agentApi = require('./agent-api'); } catch (e) { console.error('[agent-api] 未启用：' + e.message); }
+
 const PORT = Number(process.env.PORT || 8787);
 const HOST = '127.0.0.1';
 const ROOT = __dirname;
@@ -32,6 +36,7 @@ const MIME = {
   '.gif': 'image/gif',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
+  '.txt': 'text/plain; charset=utf-8',
 };
 
 /* ============================== 磁盘缓存 ============================== */
@@ -256,7 +261,8 @@ async function handleForecast(res, q) {
   if (!isFinite(lat) || !isFinite(lon)) return sendJSON(res, 400, { ok: false, error: '缺少 lat/lon' });
   const lat2 = lat.toFixed(2), lon2 = lon.toFixed(2);
   const key = 'fc_' + lat2 + '_' + lon2;
-  const hit = readCache(key, 600);
+  // 晴天钟的显式重试需要真正回源，不能再次拿到同一份缓存失败结果。
+  const hit = q.get('refresh') === '1' ? null : readCache(key, 600);
   if (hit) return sendBuf(res, 200, 'application/json; charset=utf-8', jsonWithFresh(hit.body, hit.meta.ts));
 
   const results = await Promise.all(OM_MODELS.map((m) => omFetchOne(m, lat2, lon2)));
@@ -276,7 +282,7 @@ async function handle7Timer(res, q) {
   if (!isFinite(lat) || !isFinite(lon)) return sendJSON(res, 400, { ok: false, error: '缺少 lat/lon' });
   const url = `https://www.7timer.info/bin/api.pl?lon=${lon.toFixed(2)}&lat=${lat.toFixed(2)}&product=${product}&output=json`;
   const key = 'st_' + cacheKey(url);
-  const hit = readCache(key, 2700);
+  const hit = q.get('refresh') === '1' ? null : readCache(key, 2700);
   if (hit) return sendBuf(res, 200, 'application/json; charset=utf-8', jsonWithFresh(hit.body, hit.meta.ts));
   const r = await fetchRemote(url, { src: '7timer 晴天钟' });
   if (r.status !== 200) return sendJSON(res, 502, { ok: false, error: `7Timer 返回 ${r.status}` });
@@ -588,6 +594,13 @@ const server = http.createServer((req, res) => {
     .then(async () => {
       if (pathname.startsWith('/api/') || pathname === '/img') {
         switch (true) {
+          case pathname === '/api/v1' || pathname.startsWith('/api/v1/'):
+            if (!agentApi) {
+              sendJSON(res, 503, { ok: false, error: { code: 'agent_api_unavailable', message: 'v1 未启用' } });
+              break;
+            }
+            await agentApi.handleV1(res, pathname, q, { port: PORT, sendJSON });
+            break;
           case pathname === '/api/health':
             sendJSON(res, 200, { ok: true, now: new Date().toISOString() });
             break;

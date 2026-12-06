@@ -27,6 +27,17 @@ node server.js
 
 顶栏品牌旁的太阳/月亮图标可在暗色与浅色模式间切换，选择保存在浏览器本地。旁边的圆点显示各数据源健康状态（绿=正常，黄=部分内容缺失，红=有源异常，灰=尚未请求），点开可查看最近请求时间、耗时、成功/失败次数与错误详情，可一键复制诊断信息，也能两段式确认后清空磁盘缓存。
 
+## Agent 接口（v1）
+
+除了给页面用的 `/api/*`，还提供一层只读的 `/api/v1`，把多模型原始数据整理成更适合 agent 的紧凑结构：带 UTC 偏移的时间、统一单位、共识值、模型间差异和纯文本简报。它通过本机回环调用旧接口，复用同一份缓存；v1 不改变页面和旧接口的行为，也不提供 `refresh` 参数（旧接口的 `refresh=1` 仍仅供页面刷新使用）。
+
+- `GET /api/v1/catalog`：端点、参数、模型、变量、单位与限制。
+- `GET /api/v1/forecast?lat=39.9075&lon=116.39723&hours=24&days=3`：`now`、`hourly`、`daily`、`brief`；`detail=1` 才返回逐模型数组。
+- `GET /api/v1/geocode?q=北京&limit=3`：紧凑地点候选。
+- `GET /llms.txt`：给 LLM 的快速上手说明。
+
+约定：时间均为带偏移的 ISO 8601（如 `2026-12-06T14:00:00+08:00`），`meta.fetched_at` 为数据抓取时刻，单位为 °C/mm/%/m·s⁻¹/hPa/km。v1 只读、无鉴权、仅本机可访问，且不提供强制刷新。旧 `/api/*` 仍供页面使用；v1 故障不会影响旧服务启动和页面。
+
 ## 数据来源
 
 - Open-Meteo（多模型预报、城市搜索）
@@ -43,11 +54,14 @@ node server.js
 ```
 weather-hub/
 ├─ server.js        # 零依赖 Node 服务：静态文件 + /api/* 代理 + 磁盘缓存
+├─ agent-api.js     # 只读 /api/v1 agent 接口（回环调用旧接口，复用缓存）
 ├─ smoke.js         # 冒烟自检：node smoke.js [--remote]，检查本地文件/服务/上游数据源
+├─ test-agent.js    # /api/v1 自检：node test-agent.js（需先启动服务）
 ├─ start.bat        # 双击启动
 ├─ cache/           # 运行时缓存（可随时删）
 └─ public/          # 前端（原生 HTML/CSS/JS；ECharts/Leaflet/SunCalc 已内置在 vendor/，无需联网加载）
    ├─ vendor/       # 本地化的第三方库（echarts / leaflet / suncalc）
+   ├─ llms.txt      # 给 LLM 的 /llms.txt 快速上手
    └─ js/ app.js forecast.js astro.js satellite.js typhoon.js
 ```
 

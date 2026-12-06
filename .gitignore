@@ -1,0 +1,28 @@
+# 运行时数据
+cache/
+*.log
+
+# 本地备份与评审产物（不属于源码）
+backups/
+rev_*.png
+
+# 与天气面板无关的草稿文件
+pelican-on-bicycle.svg
+pelican-ride.html
+REPORT_SPEC.md
+public/_seed.html
+
+# 密钥与本地环境（防御性，项目本身不使用任何 API Key）
+.env
+.env.*
+*.pem
+*.key
+*.crt
+id_rsa*
+
+# 操作系统 / 编辑器
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/
