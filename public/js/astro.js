@@ -36,11 +36,43 @@
     return `${Math.floor(h)}时${String(Math.round((h % 1) * 60)).padStart(2, '0')}分`;
   };
 
-  /* ---------- 状态 ---------- */
+  /* ---------- 状态：每个地点、每个数据源独立保存最后成功结果 ---------- */
+  const SOURCE_CONFIG = {
+    timer7: { name: '7Timer 天文预报', ttl: 45 * 60e3 },
+    forecast: { name: '模型云量', ttl: 10 * 60e3 },
+  };
+  const sourceCache = new Map();
+  let activeEntry = null;
   let timer7 = null;
-  let lastLoad = 0;
-  let pendingKey = null;
-  let loadVersion = 0;
+  let statusTimer = null;
+  const locKey = (loc) => `${loc.lat},${loc.lon}`;
+  const dataTime = (s) => Number(s.data && s.data.fetchedAt) || s.receivedAt;
+  const isStale = (id, s) => !!s.data && Date.now() - dataTime(s) >= SOURCE_CONFIG[id].ttl;
+  const cloudValue = (v) => Number.isFinite(v) && v >= 0 && v <= 100 ? v : null;
+  function modelTime(t) {
+    if (typeof t !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(t)) return null;
+    const d = WH.parseLocalISO(t);
+    // Date 会自动进位非法月份/日期，必须回比原字符串。
+    return d && `${d.getFullYear()}-${WH.fmtMD(d)}T${WH.fmtHM(d)}` === t ? d : null;
+  }
+  const cloudModels = (fc) => (Array.isArray(fc && fc.models) ? fc.models : []).filter((m) =>
+    m && !m.error && Array.isArray(m.hourly && m.hourly.time) && Array.isArray(m.hourly.cloud_cover) &&
+    m.hourly.time.some((t, i) => modelTime(t) && cloudValue(m.hourly.cloud_cover[i]) != null));
+
+  function entryFor(loc) {
+    const key = locKey(loc);
+    let entry = sourceCache.get(key);
+    if (!entry) {
+      entry = { key, loc: { ...loc }, sources: {} };
+      for (const id of Object.keys(SOURCE_CONFIG)) {
+        entry.sources[id] = { data: null, receivedAt: 0, lastAttempt: 0, error: '', pending: null };
+      }
+    }
+    sourceCache.delete(key);
+    sourceCache.set(key, entry);
+    if (sourceCache.size > 12) sourceCache.delete(sourceCache.keys().next().value);
+    return entry;
+  }
 
   const scoreSkeleton = () => Array.from({ length: 3 }, () => `
     <div class="score-card sk-score-card" aria-hidden="true">
@@ -55,16 +87,9 @@
       '<tr>' + '<td><span class="sk"></span></td>'.repeat(cols) + '</tr>').join('');
   };
 
-  function showSkeleton(el) {
-    el.setAttribute('aria-busy', 'true');
-    el.querySelector('#astro-scores').innerHTML = scoreSkeleton();
-    skeletonTable(el.querySelector('#astro-cloud'), 6);
-    skeletonTable(el.querySelector('#astro-sun table'), 8);
-  }
-
   const initTime = () => {
     if (!timer7 || !timer7.init) return null;
-    const s = timer7.init;
+    const s = String(timer7.init);
     return new Date(Date.UTC(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8), +s.slice(8, 10)));
   };
   const pointTime = (tp) => new Date(initTime().getTime() + tp * 3600e3);
@@ -75,7 +100,17 @@
       <div class="panel">
         <div class="panel-head">
           <h2>观星指数</h2>
-          <span class="note">未来三晚 · 综合 7Timer 云量、视宁度、透明度与月照，满分 10</span>
+          <span class="note">未来三晚 · 满分 10 · 7Timer 不可用时按模型云量估算</span>
+        </div>
+        <div class="astro-sources" aria-label="晴天钟数据源">
+          ${Object.entries(SOURCE_CONFIG).map(([id, cfg]) => `
+            <div class="astro-source" id="astro-source-${id}">
+              <div class="astro-source-head">
+                <strong>${cfg.name}</strong>
+                <button class="ghost hidden" type="button" id="astro-retry-${id}" aria-label="重试${cfg.name}">重试此源</button>
+              </div>
+              <div class="astro-source-status" id="astro-status-${id}" role="status" aria-live="polite"></div>
+            </div>`).join('')}
         </div>
         <div id="astro-scores" class="score-cards"></div>
       </div>
@@ -84,7 +119,7 @@
           <h2>晴天钟</h2>
           <span class="note" id="st-init"></span>
           <span class="spacer"></span>
-          <button class="ghost" id="st-refresh">刷新</button>
+          <button class="ghost" type="button" id="st-refresh">刷新全部</button>
         </div>
         <div id="astro-blocks"><div class="sk sk-chart"></div></div>
         <div class="legend-bar">
@@ -95,7 +130,7 @@
       <div class="panel">
         <div class="panel-head">
           <h2>模型云量对比</h2>
-          <span class="note">未来 72 小时 · 底色行为天文夜间（单位 %）</span>
+          <span class="note">未来 72 小时（单位 %）</span>
         </div>
         <div class="tbl-wrap"><table class="tbl" id="astro-cloud"><thead></thead><tbody></tbody></table></div>
       </div>
@@ -104,64 +139,141 @@
         <div class="tbl-wrap" style="max-height:none" id="astro-sun"><table class="tbl"><thead></thead><tbody></tbody></table></div>
       </div>`;
     el.querySelector('#st-refresh').onclick = () => load(true);
+    for (const id of Object.keys(SOURCE_CONFIG)) {
+      el.querySelector('#astro-retry-' + id).onclick = () => load(true, id);
+    }
     if (!WH.state.loc) {
+      activeEntry = null;
+      timer7 = null;
       el.innerHTML += '<div class="loading">请先点击右上角设置地点</div>';
       return;
     }
-    showSkeleton(el);
-    load();
+    activeEntry = entryFor(WH.state.loc);
+    // 日月时刻为本地计算，不等待任一远程数据源。
+    renderSun(el);
+    return load();
   }
 
-  async function load(force) {
-    const el = document.getElementById('view-astro');
-    if (!WH.state.loc) return;
-    const loc = WH.state.loc;
-    const { lat, lon } = loc;
-    const key = `${lat},${lon}`;
-    if (pendingKey === key) return;
-    if (!force && timer7 && Date.now() - lastLoad < 30 * 60 * 1000) {
-      el.removeAttribute('aria-busy');
-      return;
+  function renderSourceStatus(el, entry) {
+    let busy = false;
+    for (const [id, cfg] of Object.entries(SOURCE_CONFIG)) {
+      const s = entry.sources[id];
+      const pending = !!s.pending;
+      const stale = isStale(id, s);
+      const missing = id === 'forecast' && s.data
+        ? (s.data.models || []).filter((m) => m && m.error).map((m) => m.label).join('、') : '';
+      busy = busy || pending;
+      const parts = [pending ? '更新中' : s.error ? '更新失败' : s.data ? '可用' : '尚无数据'];
+      if (s.data) {
+        const at = new Date(dataTime(s));
+        parts.push(`抓取于 ${at.getFullYear()}-${WH.fmtMD(at)} ${WH.fmtHM(at)}`);
+        if (stale) parts.push('已过期，仅供参考');
+        if (s.error) parts.push('已保留上次成功数据');
+      } else if (s.error) {
+        parts.push('暂无可保留的数据');
+      }
+      if (missing) parts.push(`${missing} 暂不可用`);
+      if (s.error) parts.push(s.error);
+      const status = el.querySelector('#astro-status-' + id);
+      const text = parts.join(' · ');
+      if (status.textContent !== text) status.textContent = text;
+      el.querySelector('#astro-source-' + id).dataset.state = s.error && !s.data ? 'error' : s.error || stale || missing ? 'warn' : 'ok';
+      const retry = el.querySelector('#astro-retry-' + id);
+      retry.classList.toggle('hidden', !s.error && !stale && !missing);
+      retry.disabled = pending;
+      retry.textContent = pending ? '重试中…' : '重试此源';
     }
-    const version = ++loadVersion;
-    pendingKey = key;
-    el.setAttribute('aria-busy', 'true');
-    try {
-      const [st, fc] = await Promise.all([WH.api(`/api/7timer?lat=${lat}&lon=${lon}`), ensureForecast(loc)]);
-      if (version !== loadVersion) return;
-      timer7 = st;
-      lastLoad = Date.now();
-      renderScores(el);
-      renderBlocks(el);
-      renderCloud(el, fc);
-      renderSun(el);
-    } catch (e) {
-      if (version !== loadVersion) return;
-      WH.toast('晴天钟数据获取失败：' + e.message);
-      el.querySelector('#astro-scores').innerHTML = `<div class="loading" style="color:var(--err)">${WH.esc(e.message)}</div>`;
-      el.querySelector('#astro-blocks').innerHTML = '<div class="faint">晴天钟数据暂不可用</div>';
-      const cloud = el.querySelector('#astro-cloud');
-      cloud.classList.remove('tbl-skeleton');
-      cloud.querySelector('thead').innerHTML = '';
-      cloud.querySelector('tbody').innerHTML = '';
-      renderSun(el);
-    } finally {
-      if (version === loadVersion) {
-        pendingKey = null;
-        el.removeAttribute('aria-busy');
+    el.querySelector('#st-refresh').disabled = busy;
+  }
+
+  function renderResults(entry) {
+    if (activeEntry !== entry || !WH.state.loc || locKey(WH.state.loc) !== entry.key) return;
+    const el = document.getElementById('view-astro');
+    const st = entry.sources.timer7;
+    const fc = entry.sources.forecast;
+    timer7 = st.data;
+    if (!st.data && !fc.data && (st.pending || fc.pending)) {
+      el.querySelector('#astro-scores').innerHTML = scoreSkeleton();
+    } else {
+      renderScores(el, fc.data);
+    }
+    const blocks = el.querySelector('#astro-blocks');
+    blocks.setAttribute('aria-busy', String(!!st.pending));
+    if (st.data) renderBlocks(el);
+    else {
+      el.querySelector('#st-init').textContent = '';
+      blocks.innerHTML = st.pending ? '<div class="sk sk-chart" aria-hidden="true"></div>'
+        : '<div class="faint">7Timer 暂不可用，可重试此源；模型云量和日月时刻仍可独立查看。</div>';
+    }
+    const cloud = el.querySelector('#astro-cloud');
+    cloud.setAttribute('aria-busy', String(!!fc.pending));
+    if (!fc.data && fc.pending) skeletonTable(cloud, 6);
+    else renderCloud(el, fc.data);
+    renderSourceStatus(el, entry);
+  }
+
+  function validateSource(id, d) {
+    if (id === 'timer7') {
+      if (!/^\d{10}$/.test(String(d && d.init)) || !Array.isArray(d.dataseries) || !d.dataseries.length ||
+          !d.dataseries.every((p) => p && Number.isFinite(p.timepoint))) {
+        throw new Error('7Timer 未返回有效天文预报');
+      }
+    } else if (!cloudModels(d).length) {
+      throw new Error('没有可用的模型云量数据');
+    }
+  }
+
+  async function fetchSource(id, loc, force) {
+    if (id === 'forecast' && !force) {
+      const cached = WH.state.forecast;
+      const at = Number(cached && cached.fetchedAt) || WH.state.forecastAt;
+      if (cached && cached.lat === loc.lat && cached.lon === loc.lon &&
+          Date.now() - at < SOURCE_CONFIG.forecast.ttl && cloudModels(cached).length) return cached;
+    }
+    const path = id === 'timer7' ? '/api/7timer' : '/api/forecast';
+    return WH.api(`${path}?lat=${loc.lat}&lon=${loc.lon}${force ? '&refresh=1' : ''}`);
+  }
+
+  function loadSource(entry, id, force) {
+    const s = entry.sources[id];
+    if (s.pending) return s.pending;
+    s.lastAttempt = Date.now();
+    // 每个源自行收敛失败，成功源不必等另一个源完成才显示。
+    s.pending = Promise.resolve().then(async () => {
+      try {
+        const d = await fetchSource(id, entry.loc, force);
+        validateSource(id, d);
+        s.data = d;
+        s.receivedAt = Date.now();
+        s.error = '';
+        if (id === 'forecast' && activeEntry === entry && WH.state.loc && locKey(WH.state.loc) === entry.key) {
+          WH.state.forecast = d;
+          WH.state.forecastAt = s.receivedAt;
+        }
+      } catch (e) {
+        s.error = e.message || '请求失败，请稍后重试';
+      } finally {
+        s.pending = null;
+        renderResults(entry);
+      }
+    });
+    return s.pending;
+  }
+
+  function load(force = false, only = null) {
+    if (!WH.state.loc) return Promise.resolve();
+    const entry = entryFor(WH.state.loc);
+    activeEntry = entry;
+    const jobs = [];
+    for (const id of only ? [only] : Object.keys(SOURCE_CONFIG)) {
+      const s = entry.sources[id];
+      if (s.pending) jobs.push(s.pending);
+      else if (force || ((!s.data || isStale(id, s) || s.error) && Date.now() - s.lastAttempt >= 60000)) {
+        jobs.push(loadSource(entry, id, force || !!s.error));
       }
     }
-  }
-
-  async function ensureForecast(loc) {
-    if (WH.state.forecast && Date.now() - WH.state.forecastAt < 10 * 60 * 1000) return WH.state.forecast;
-    const { lat, lon } = loc;
-    const d = await WH.api(`/api/forecast?lat=${lat}&lon=${lon}`);
-    if (WH.state.loc === loc) {
-      WH.state.forecast = d;
-      WH.state.forecastAt = Date.now();
-    }
-    return d;
+    renderResults(entry);
+    return Promise.all(jobs);
   }
 
   /* ---------- 观星指数 ---------- */
@@ -182,14 +294,15 @@
   }
 
   function nightModelCloud(win, fc) {
-    const models = (fc && fc.models || []).filter((m) => !m.error && m.hourly && m.hourly.cloud_cover);
-    for (const lbl of ['EC', 'GFS', 'ICON', 'CMA']) {
+    const models = cloudModels(fc);
+    for (const lbl of ['EC', 'GFS', 'ICON', 'CMA', 'GEM']) {
       const m = models.find((x) => x.label === lbl);
       if (!m) continue;
       const vals = [];
       for (let i = 0; i < m.hourly.time.length; i++) {
-        const d = WH.parseLocalISO(m.hourly.time[i]);
-        if (d >= win.start && d <= win.end && m.hourly.cloud_cover[i] != null) vals.push(m.hourly.cloud_cover[i]);
+        const d = modelTime(m.hourly.time[i]);
+        const v = cloudValue(m.hourly.cloud_cover[i]);
+        if (d && d >= win.start && d <= win.end && v != null) vals.push(v);
       }
       if (vals.length) return { cloudFrac: vals.reduce((a, b) => a + b, 0) / vals.length / 100, src: lbl, seePen: null, transpPen: null, n: vals.length };
     }
@@ -240,7 +353,7 @@
     return { s, e, avg: best.avg };
   }
 
-  function renderScores(el) {
+  function renderScores(el, fc) {
     const box = el.querySelector('#astro-scores');
     if (!WH.state.loc) return;
     const { lat, lon } = WH.state.loc;
@@ -254,11 +367,16 @@
         continue;
       }
       let n = timer7 ? night7t(win) : null;
+      let sourceId = 'timer7';
       let src = '7Timer';
       if (!n) {
-        n = nightModelCloud(win, WH.state.forecast);
-        src = n ? '模型云量（' + n.src + '）' : '无数据';
+        n = nightModelCloud(win, fc);
+        sourceId = 'forecast';
+        src = n ? '模型云量估算（' + n.src + '）' : '无数据';
       }
+      const source = activeEntry.sources[sourceId];
+      const referenceOnly = !!n && (!!source.error || isStale(sourceId, source));
+      if (referenceOnly) src += ' · 旧数据，仅供参考';
       const mp = moonPenalty(win, lat, lon);
       let score = null;
       if (n) {
@@ -280,7 +398,7 @@
             <span>透明度 <b>${n && n.transpPen != null ? TRANS_TXT[Math.max(1, Math.min(8, Math.round(1 + n.transpPen * 7)))] : '–'}</b></span>
             <span style="grid-column:1/3" class="faint">${src} · ${n ? n.n : 0} 个采样</span>
           </div>
-          ${bw ? `<div class="best">推荐窗口 <b>${WH.pad(bw.s.getHours())}:00 – ${WH.pad(bw.e.getHours())}:${WH.pad(bw.e.getMinutes())}</b> · 时段评分约 ${bw.avg.toFixed(1)}</div>` : ''}
+          ${bw ? `<div class="best">${referenceOnly ? '参考窗口（旧数据）' : '推荐窗口'} <b>${WH.pad(bw.s.getHours())}:00 – ${WH.pad(bw.e.getHours())}:${WH.pad(bw.e.getMinutes())}</b> · 时段评分约 ${bw.avg.toFixed(1)}</div>` : ''}
         </div>`);
     }
     box.innerHTML = cards.join('');
@@ -351,28 +469,22 @@
 
   /* ---------- 模型云量对比表 ---------- */
   function renderCloud(el, fc) {
-    const models = (fc.models || []).filter((m) => !m.error && m.hourly && m.hourly.cloud_cover);
+    const models = cloudModels(fc);
     const colors = { EC: '#e8a23c', GFS: '#5aa9e6', ICON: '#58b368', CMA: '#e06060', GEM: '#9d8cd8' };
     const thead = el.querySelector('#astro-cloud thead');
     const tbody = el.querySelector('#astro-cloud tbody');
     el.querySelector('#astro-cloud').classList.remove('tbl-skeleton');
-    if (!models.length) { tbody.innerHTML = ''; return; }
+    if (!models.length) {
+      thead.innerHTML = '<tr><th scope="col">模型云量</th></tr>';
+      tbody.innerHTML = '<tr><td class="txt">模型云量暂不可用，可重试此源；7Timer 和日月时刻不受影响。</td></tr>';
+      return;
+    }
     thead.innerHTML = '<tr><th scope="col">时间</th>' + models.map((m) => `<th scope="col"><span class="mdot" style="background:${colors[m.label] || '#888'}"></span>${m.label}</th>`).join('') + '</tr>';
 
-    let axis = models[0];
-    for (const m of models) if (m.hourly.time.length > axis.hourly.time.length) axis = m;
-    const times = axis.hourly.time;
-
-    const { lat, lon } = WH.state.loc;
-    const nightSet = new Set();
-    const base = new Date(); base.setHours(12, 0, 0, 0);
-    for (let i = -1; i < 4; i++) {
-      const win = astroNight(new Date(base.getTime() + i * 86400e3), lat, lon);
-      if (!win) continue;
-      for (let k = 0; k < times.length; k++) {
-        const d = WH.parseLocalISO(times[k]);
-        if (d >= win.start && d <= win.end) nightSet.add(times[k]);
-      }
+    let times = [];
+    for (const m of models) {
+      const validTimes = m.hourly.time.filter((t) => modelTime(t));
+      if (validTimes.length > times.length) times = validTimes;
     }
 
     const nowH = new Date(); nowH.setMinutes(0, 0, 0);
@@ -382,7 +494,10 @@
 
     const valMaps = models.map((m) => {
       const map = new Map();
-      m.hourly.time.forEach((t, i) => { if (m.hourly.cloud_cover[i] != null) map.set(t, m.hourly.cloud_cover[i]); });
+      m.hourly.time.forEach((t, i) => {
+        const v = cloudValue(m.hourly.cloud_cover[i]);
+        if (modelTime(t) && v != null) map.set(t, v);
+      });
       return map;
     });
 
@@ -392,17 +507,16 @@
       const t = times[i];
       const dt = WH.parseLocalISO(t);
       if (!dt) continue;
-      const night = nightSet.has(t);
       if (dt.getDate() !== lastDay) {
         lastDay = dt.getDate();
-        html += `<tr class="day-sep"><td colspan="${models.length + 1}">${WH.pad(dt.getMonth() + 1)}-${WH.pad(dt.getDate())} 周${WH.WEEK[dt.getDay()]}${night ? ' · 入夜' : ''}</td></tr>`;
+        html += `<tr class="day-sep"><td colspan="${models.length + 1}">${WH.pad(dt.getMonth() + 1)}-${WH.pad(dt.getDate())} 周${WH.WEEK[dt.getDay()]}</td></tr>`;
       }
       const cells = models.map((m, k) => {
         const v = valMaps[k].get(t);
         const style = v == null ? ' class="val-null"' : v >= 80 ? ' style="color:var(--txt);font-weight:600"' : v >= 40 ? '' : ' style="color:var(--dim)"';
         return `<td${style}>${v == null ? '–' : Math.round(v)}</td>`;
       }).join('');
-      html += `<tr${night ? ' class="night"' : ''}><td class="txt">${WH.pad(dt.getHours())}:00</td>${cells}</tr>`;
+      html += `<tr><td class="txt">${WH.pad(dt.getHours())}:00</td>${cells}</tr>`;
     }
     tbody.innerHTML = html;
   }
@@ -440,8 +554,18 @@
 
   WH.modules.astro = {
     inited: false,
-    init(el) { render(el); },
-    onLoc() { loadVersion++; pendingKey = null; timer7 = null; lastLoad = 0; render(document.getElementById('view-astro')); },
-    onShow() { if (Date.now() - lastLoad > 30 * 60 * 1000) load(true); },
+    init(el) {
+      clearInterval(statusTimer);
+      statusTimer = setInterval(() => {
+        if (WH.state.tab !== 'astro' || document.hidden || !activeEntry) return;
+        renderSourceStatus(el, activeEntry);
+        if (activeEntry.sources.timer7.data || activeEntry.sources.forecast.data) {
+          renderScores(el, activeEntry.sources.forecast.data);
+        }
+      }, 60000);
+      return render(el);
+    },
+    onLoc() { return render(document.getElementById('view-astro')); },
+    onShow() { return load(); },
   };
 })();

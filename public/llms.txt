@@ -1,0 +1,88 @@
+# weather-hub agent API (v1)
+
+Local, read-only weather API for AI agents. No authentication. No API key.
+Base URL: http://127.0.0.1:8787
+
+This server is a local weather dashboard. The existing `/api/*` endpoints power the
+browser UI; prefer `/api/v1/*` for agent use. The v1 layer is additive: it reads the
+same cached data and does not change the UI or the old endpoints.
+
+Full agent behaviour spec - how to fetch data, how to turn it into a weather
+briefing, how to handle each error code, what NOT to do:
+see AGENTS.md at the repository root.
+
+## Start here
+
+GET /api/v1/catalog
+  Returns all endpoints, parameters, models, variables, units, limits and conventions.
+
+GET /llms.txt
+  This file.
+
+## Endpoints
+
+GET /api/v1/forecast?lat=39.9075&lon=116.39723&hours=24&days=3
+  Compact multi-model forecast:
+  - meta: location, IANA timezone, utc_offset_seconds, fetched_at (ISO UTC),
+    age_seconds, units, available/missing models
+  - now: forecast for the current/next hour (not an observation)
+  - hourly[]: consensus temperature, feels-like, precipitation, precipitation
+    probability, wind/gust/direction, cloud, humidity, pressure, visibility,
+    weather text/code, model spread and models_n
+  - daily[]: consensus max/min temperature, precipitation, probability, max wind,
+    model spread, divergent flag, models_n
+  - brief: plain-text Chinese summary plus structured rain episodes, trend,
+    divergences and wind alert
+  Parameters:
+    lat, lon       required; lat -90..90, lon -180..180
+    hours          1..168, default 72
+    days           1..16, default 7
+    models         all (default) or comma-separated labels: EC,GFS,ICON,CMA,GEM
+    detail         0 (default) or 1; 1 adds by_model hourly arrays for the
+                   requested hours (temperature, precipitation, probability,
+                   wind, cloud)
+  No refresh parameter: v1 reads the existing cache/upstream result. To force a
+  refresh, use the UI's refresh button or wait for the normal cache TTL.
+  Legacy note: /api/forecast and /api/7timer accept refresh=1 for the browser UI;
+  v1 intentionally does not forward that parameter.
+
+GET /api/v1/geocode?q=北京&limit=5
+  Compact place candidates: name, admin1, admin2, country, country_code, lat, lon,
+  timezone. Use the returned lat/lon with /api/v1/forecast.
+
+## Conventions
+
+- Time: ISO 8601 with UTC offset, e.g. 2026-12-06T14:00:00+08:00.
+  meta.timezone is the IANA name; meta.utc_offset_seconds is the offset at the
+  response time. Hourly ISO strings carry their own offset across DST changes.
+- meta.fetched_at is ISO UTC; meta.age_seconds is the data age.
+- Units: °C, mm, %, m/s, hPa, km, degrees.
+- Success: { "ok": true, "meta": {...}, ... }
+- Error: HTTP 400/404/502/504/500 with
+  { "ok": false, "error": { "code": "...", "message": "..." } }
+- lat/lon are required and range-checked. Missing or invalid values return 400
+  invalid_latlon; they are not silently treated as (0,0).
+
+## Typical agent flow
+
+1. If the user gave a city name:
+   GET /api/v1/geocode?q=<city>&limit=3
+2. Take the best result's lat/lon:
+   GET /api/v1/forecast?lat=<lat>&lon=<lon>&hours=24&days=3
+3. Read meta, now, daily, hourly and brief. Use brief.text for a human-readable
+   answer; use the structured fields for calculations.
+4. If model disagreement matters, set models=EC,GFS or detail=1.
+
+## Examples
+
+curl "http://127.0.0.1:8787/api/v1/catalog"
+curl "http://127.0.0.1:8787/api/v1/forecast?lat=39.9075&lon=116.39723&hours=24&days=3"
+curl "http://127.0.0.1:8787/api/v1/forecast?lat=40.7128&lon=-74.0060&models=EC,GFS"
+curl "http://127.0.0.1:8787/api/v1/geocode?q=%E5%8C%97%E4%BA%AC&limit=3"
+
+## Limits / scope
+
+- Read-only; local only (127.0.0.1); no authentication.
+- hours 1..168, days 1..16, geocode limit 1..10.
+- Forecast values are model output, not station observations.
+- Astro, typhoon and satellite v1 endpoints are not part of Phase 1.
