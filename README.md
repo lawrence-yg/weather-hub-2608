@@ -32,14 +32,14 @@ node server.js
 除了给页面用的 `/api/*`，还提供一层只读的 `/api/v1`，把多模型原始数据整理成更适合 agent 的紧凑结构：带 UTC 偏移的时间、统一单位、共识值、模型间差异和纯文本简报。它通过本机回环调用旧接口，复用同一份缓存；v1 不改变页面和旧接口的行为，也不提供 `refresh` 参数（旧接口的 `refresh=1` 仍仅供页面刷新使用）。
 
 - `GET /api/v1/catalog`：端点、参数、模型、变量、单位与限制。
-- `GET /api/v1/forecast?lat=39.9075&lon=116.39723&hours=24&days=3`：`now`、`hourly`、`daily`、`brief`；`detail=1` 才返回逐模型数组。
+- `GET /api/v1/forecast?lat=78.9113&lon=13.7891&hours=24&days=3`：`now`、`hourly`、`daily`、`brief`；`detail=1` 才返回逐模型数组。
 - `GET /api/v1/geocode?q=北京&limit=3`：紧凑地点候选。
 - `GET /llms.txt`：给 LLM 的快速上手说明。
 
 约定：时间均为带偏移的 ISO 8601（如 `2026-12-06T14:00:00+08:00`），`meta.fetched_at` 为数据抓取时刻，单位为 °C/mm/%/m·s⁻¹/hPa/km。v1 只读、无鉴权、仅本机可访问，且不提供强制刷新。旧 `/api/*` 仍供页面使用；v1 故障不会影响旧服务启动和页面。
 > Agent 的行为规范（怎么取数、怎么把数据写成简报、每个错误码怎么处理、哪些做法禁止）见 [AGENTS.md](AGENTS.md)。
-
-## 数据来源
+  (该功能处于非常早期的阶段，欢迎提意见）
+> ## 数据来源
 
 - Open-Meteo（多模型预报、城市搜索）
 - 7Timer!（晴天钟天文预报）
